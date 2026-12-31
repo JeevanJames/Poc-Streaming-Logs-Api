@@ -33,6 +33,14 @@
         <label>End timestamp (optional; ISO 8601 with offset)
             <input id="endTimestamp" type="text" placeholder="2026-12-31T07:05:00Z" size="30">
         </label>
+        <fieldset>
+            <legend>Levels (none selected means all)</legend>
+            <label><input type="checkbox" name="level" value="E"> Error</label>
+            <label><input type="checkbox" name="level" value="W"> Warning</label>
+            <label><input type="checkbox" name="level" value="I"> Information</label>
+            <label><input type="checkbox" name="level" value="D"> Debug</label>
+            <label><input type="checkbox" name="level" value="V"> Verbose</label>
+        </fieldset>
         <button id="start" type="submit">Start</button>
         <button id="stop" type="button" disabled>Cancel</button>
     </form>
@@ -140,6 +148,8 @@
             const endTimestamp = document.getElementById('endTimestamp').value.trim();
             if (startTimestamp) url.searchParams.set('startTimestamp', startTimestamp);
             if (endTimestamp) url.searchParams.set('endTimestamp', endTimestamp);
+            const levels = Array.from(form.querySelectorAll('input[name="level"]:checked'), input => input.value).join('');
+            if (levels) url.searchParams.set('l', levels);
             logs.replaceChildren();
             count = 0;
             controller = new AbortController();

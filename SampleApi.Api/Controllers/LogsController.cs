@@ -15,7 +15,7 @@ public class LogsController(IWebHostEnvironment environment, IResponseCompressio
     [HttpGet]
     [HttpGet("flush-per-chunk")]
     [Produces("text/plain")]
-    public Task<IActionResult> Get([FromQuery] DateTimeOffset? startTimestamp = null, [FromQuery] DateTimeOffset? endTimestamp = null, CancellationToken cancellationToken = default)
+    public Task<IActionResult> Get([FromQuery] DateTimeOffset? startTimestamp = null, [FromQuery] DateTimeOffset? endTimestamp = null, [FromQuery] string? l = null, CancellationToken cancellationToken = default)
     {
         DateTimeOffset now = DateTimeOffset.UtcNow;
         DateTimeOffset start = startTimestamp ?? now.AddMinutes(-5);
@@ -23,10 +23,38 @@ public class LogsController(IWebHostEnvironment environment, IResponseCompressio
         if (start > end)
             return Task.FromResult<IActionResult>(BadRequest("startTimestamp must be at or before endTimestamp."));
 
-        return StreamLogs(start, end, cancellationToken);
+        if (l is null && Request.Query.ContainsKey("l"))
+            return Task.FromResult<IActionResult>(BadRequest("l must contain only E, W, I, D or V."));
+
+        HashSet<string>? levels = null;
+        if (l is not null)
+        {
+            string codes = l.Trim();
+            if (codes.Length == 0)
+                return Task.FromResult<IActionResult>(BadRequest("l must contain only E, W, I, D or V."));
+
+            levels = [with(capacity: 5, StringComparer.OrdinalIgnoreCase)];
+            foreach (char code in codes)
+            {
+                string? level = code switch
+                {
+                    'E' or 'e' => "Error",
+                    'W' or 'w' => "Warning",
+                    'I' or 'i' => "Information",
+                    'D' or 'd' => "Debug",
+                    'V' or 'v' => "Verbose",
+                    _ => null
+                };
+                if (level is null)
+                    return Task.FromResult<IActionResult>(BadRequest("l must contain only E, W, I, D or V."));
+                levels.Add(level);
+            }
+        }
+
+        return StreamLogs(start, end, levels, cancellationToken);
     }
 
-    private async Task<IActionResult> StreamLogs(DateTimeOffset startTimestamp, DateTimeOffset endTimestamp, CancellationToken cancellationToken)
+    private async Task<IActionResult> StreamLogs(DateTimeOffset startTimestamp, DateTimeOffset endTimestamp, HashSet<string>? levels, CancellationToken cancellationToken)
     {
         try
         {
@@ -102,6 +130,9 @@ public class LogsController(IWebHostEnvironment environment, IResponseCompressio
                     }
 
                     if (eventTime < startTimestamp || eventTime > endTimestamp)
+                        continue;
+
+                    if (levels is not null && !levels.Contains(entry.Level ?? "Information"))
                         continue;
 
                     batch.Append(line).Append('\n');

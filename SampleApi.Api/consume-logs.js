@@ -2,6 +2,7 @@
 // await consumeLogs('/api/logs', entry => console.log(entry));
 // The default range is the five minutes ending at request time (UTC). For an explicit inclusive range:
 // await consumeLogs('/api/logs?startTimestamp=2026-12-31T07%3A00%3A00Z&endTimestamp=2026-12-31T07%3A05%3A00Z', entry => console.log(entry));
+// Add &l=EW to select Error and Warning; omit l for all levels.
 // Encode '+' in timezone offsets as %2B.
 // Files stream newest-first by name; entries remain in their original order within each file.
 // Invalid JSON and entries with invalid or missing timestamps are skipped.
