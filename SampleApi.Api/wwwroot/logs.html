@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Streaming logs</title>
+    <style>
+        body { font: 16px system-ui, sans-serif; max-width: 1000px; margin: 2rem auto; padding: 0 1rem; color: #20232a; }
+        form { display: flex; flex-wrap: wrap; align-items: end; gap: 1rem; }
+        label { display: grid; gap: .3rem; }
+        input, select, button { font: inherit; padding: .4rem; }
+        #status { white-space: pre-wrap; }
+        .error { color: #a00000; }
+        #logs { padding: 0; list-style: none; }
+        #logs li { border-top: 1px solid #ccc; padding: .6rem 0; overflow-wrap: anywhere; }
+        #logs time, #logs strong { margin-right: .7rem; }
+        #logs pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .85rem; }
+    </style>
+</head>
+<body>
+    <h1>Streaming logs</h1>
+    <p>Connect to the HTTPS API on this origin. Display is limited to the latest 500 received entries.</p>
+    <form id="controls">
+        <label>Endpoint
+            <select id="endpoint">
+                <option value="/api/logs">Logs</option>
+                <option value="/api/logs/flush-per-chunk">Logs (compatibility route)</option>
+            </select>
+        </label>
+        <label>Start timestamp (optional; ISO 8601 with offset)
+            <input id="startTimestamp" type="text" placeholder="2026-12-31T07:00:00Z" size="30">
+        </label>
+        <label>End timestamp (optional; ISO 8601 with offset)
+            <input id="endTimestamp" type="text" placeholder="2026-12-31T07:05:00Z" size="30">
+        </label>
+        <button id="start" type="submit">Start</button>
+        <button id="stop" type="button" disabled>Cancel</button>
+    </form>
+    <p>Both bounds are inclusive. If omitted, start defaults to five minutes before the request and end defaults to the request time (UTC).</p>
+    <p id="status" role="status" aria-live="polite">Ready.</p>
+    <ul id="logs" aria-label="Received log entries"></ul>
+    <script>
+        const form = document.getElementById('controls');
+        const startButton = document.getElementById('start');
+        const stopButton = document.getElementById('stop');
+        const status = document.getElementById('status');
+        const logs = document.getElementById('logs');
+        let controller = null;
+        let count = 0;
+
+        function updateStatus(message, isError = false) {
+            status.textContent = `${message} Received: ${count}.`;
+            status.classList.toggle('error', isError);
+        }
+
+        function displayEntry(entry) {
+            const item = document.createElement('li');
+            const time = document.createElement('time');
+            const level = document.createElement('strong');
+            const message = document.createElement('span');
+            const details = document.createElement('details');
+            const summary = document.createElement('summary');
+            const raw = document.createElement('pre');
+            time.textContent = entry['@t'] ?? '(no timestamp)';
+            level.textContent = entry['@l'] ?? 'Information';
+            message.textContent = entry['@m'] ?? entry['@mt'] ?? '(no message)';
+            summary.textContent = 'Structured properties';
+            raw.textContent = JSON.stringify(entry, null, 2);
+            details.append(summary, raw);
+            item.append(time, level, message, details);
+            logs.appendChild(item);
+            if (logs.children.length > 500) logs.firstElementChild.remove();
+            count++;
+        }
+
+        async function consume(url, signal) {
+            const response = await fetch(url, { signal });
+            if (!response.ok) throw new Error(`Request failed: HTTP ${response.status} ${response.statusText}`);
+            if (!response.body) throw new Error('Streaming responses are not supported by this browser.');
+            updateStatus('Streaming.');
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder('utf-8', { fatal: true });
+            let pending = '';
+            let complete = false;
+            let lineNumber = 0;
+
+            function processLine(line) {
+                lineNumber++;
+                if (!line.trim()) return;
+                let entry;
+                try {
+                    entry = JSON.parse(line);
+                } catch (error) {
+                    throw new Error(`Invalid JSON on line ${lineNumber}: ${error.message}`);
+                }
+                if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+                    throw new Error(`Expected a log object on line ${lineNumber}.`);
+                }
+                displayEntry(entry);
+            }
+
+            function processText(text) {
+                pending += text;
+                let start = 0;
+                let newline;
+                while ((newline = pending.indexOf('\n', start)) !== -1) {
+                    processLine(pending.slice(start, newline));
+                    start = newline + 1;
+                }
+                pending = pending.slice(start);
+            }
+
+            try {
+                while (true) {
+                    const { value, done } = await reader.read();
+                    if (done) break;
+                    processText(decoder.decode(value, { stream: true }));
+                    updateStatus('Streaming.');
+                }
+                processText(decoder.decode());
+                if (pending.length) processLine(pending);
+                complete = true;
+            } finally {
+                if (!complete) {
+                    try { await reader.cancel(); } catch (error) { console.error('Could not cancel the response stream:', error); }
+                }
+                reader.releaseLock();
+            }
+        }
+
+        form.addEventListener('submit', async event => {
+            event.preventDefault();
+            if (controller) return;
+            if (location.protocol !== 'https:') {
+                updateStatus('Open this page through the HTTPS API, for example https://localhost:7213/logs.html.', true);
+                return;
+            }
+            const url = new URL(document.getElementById('endpoint').value, location.origin);
+            const startTimestamp = document.getElementById('startTimestamp').value.trim();
+            const endTimestamp = document.getElementById('endTimestamp').value.trim();
+            if (startTimestamp) url.searchParams.set('startTimestamp', startTimestamp);
+            if (endTimestamp) url.searchParams.set('endTimestamp', endTimestamp);
+            logs.replaceChildren();
+            count = 0;
+            controller = new AbortController();
+            startButton.disabled = true;
+            stopButton.disabled = false;
+            updateStatus('Connecting.');
+            try {
+                await consume(url, controller.signal);
+                updateStatus('Complete.');
+            } catch (error) {
+                if (error.name === 'AbortError') updateStatus('Cancelled.');
+                else updateStatus(`Error: ${error.message}`, true);
+            } finally {
+                controller = null;
+                startButton.disabled = false;
+                stopButton.disabled = true;
+            }
+        });
+        stopButton.addEventListener('click', () => controller?.abort());
+    </script>
+</body>
+</html>

@@ -1,46 +1,32 @@
-using System.Buffers;
-using System.Globalization;
 using System.Text;
 using System.Text.Json;
 
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.ResponseCompression;
+using Microsoft.Extensions.Options;
 using Microsoft.Net.Http.Headers;
 
 namespace SampleApi.Api.Controllers;
 
 [ApiController]
 [Route("api/[controller]")]
-public class LogsController(IWebHostEnvironment environment, IResponseCompressionProvider compressionProvider, ILogger<LogsController> logger) : ControllerBase
+public class LogsController(IWebHostEnvironment environment, IResponseCompressionProvider compressionProvider, IOptions<LogStreamingOptions> options, ILogger<LogsController> logger) : ControllerBase
 {
     [HttpGet]
-    [Produces("text/plain")]
-    public Task<IActionResult> Get([FromQuery] bool disableCompression = false, [FromQuery] string? oldestTimestamp = null, CancellationToken cancellationToken = default) =>
-        ExecuteStream(disableCompression, flushPerChunk: false, oldestTimestamp, cancellationToken);
-
     [HttpGet("flush-per-chunk")]
     [Produces("text/plain")]
-    public Task<IActionResult> GetFlushPerChunk([FromQuery] bool disableCompression = false, [FromQuery] string? oldestTimestamp = null, CancellationToken cancellationToken = default) =>
-        ExecuteStream(disableCompression, flushPerChunk: true, oldestTimestamp, cancellationToken);
-
-    private async Task<IActionResult> ExecuteStream(bool disableCompression, bool flushPerChunk, string? oldestTimestamp, CancellationToken cancellationToken)
+    public Task<IActionResult> Get([FromQuery] DateTimeOffset? startTimestamp = null, [FromQuery] DateTimeOffset? endTimestamp = null, CancellationToken cancellationToken = default)
     {
-        DateTimeOffset? cutoff = null;
-        if (Request.Query.ContainsKey("oldestTimestamp"))
-        {
-            if (!DateTimeOffset.TryParseExact(oldestTimestamp, "ddMMyyyyHHmm", CultureInfo.InvariantCulture,
-                    DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out DateTimeOffset parsed)
-                || parsed.ToString("ddMMyyyyHHmm", CultureInfo.InvariantCulture) != oldestTimestamp)
-            {
-                return BadRequest(new ProblemDetails { Status = StatusCodes.Status400BadRequest, Title = "Invalid oldestTimestamp", Detail = "Use ddMMyyyyHHmm in UTC with a 24-hour clock." });
-            }
-            cutoff = parsed;
-        }
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        DateTimeOffset start = startTimestamp ?? now.AddMinutes(-5);
+        DateTimeOffset end = endTimestamp ?? now;
+        if (start > end)
+            return Task.FromResult<IActionResult>(BadRequest("startTimestamp must be at or before endTimestamp."));
 
-        return await StreamLogs(disableCompression, flushPerChunk, cutoff, cancellationToken);
+        return StreamLogs(start, end, cancellationToken);
     }
 
-    private async Task<IActionResult> StreamLogs(bool disableCompression, bool flushPerChunk, DateTimeOffset? cutoff, CancellationToken cancellationToken)
+    private async Task<IActionResult> StreamLogs(DateTimeOffset startTimestamp, DateTimeOffset endTimestamp, CancellationToken cancellationToken)
     {
         try
         {
@@ -60,47 +46,10 @@ public class LogsController(IWebHostEnvironment environment, IResponseCompressio
                 return NotFound();
             }
 
-            if (cutoff is { } threshold)
-            {
-                var selectedPaths = new List<string>();
-                var skippedFiles = new List<string>();
-                foreach (string path in paths)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    try
-                    {
-                        await using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.Asynchronous | FileOptions.SequentialScan);
-                        using var reader = new StreamReader(input, new UTF8Encoding(false, true), detectEncodingFromByteOrderMarks: true, bufferSize: 4096, leaveOpen: true);
-                        string? firstLine = await reader.ReadLineAsync(cancellationToken) ?? throw new InvalidDataException("The file is empty.");
-                        using JsonDocument document = JsonDocument.Parse(firstLine);
-                        if (document.RootElement.ValueKind != JsonValueKind.Object
-                            || !document.RootElement.TryGetProperty("@t", out JsonElement timestamp)
-                            || timestamp.ValueKind != JsonValueKind.String
-                            || !timestamp.TryGetDateTimeOffset(out DateTimeOffset eventTime))
-                        {
-                            throw new InvalidDataException("The first log entry has an invalid or missing @t timestamp.");
-                        }
-
-                        selectedPaths.Add(path);
-                        if (eventTime < threshold) break;
-                    }
-                    catch (Exception exception) when (exception is IOException or InvalidDataException or UnauthorizedAccessException or JsonException or DecoderFallbackException)
-                    {
-                        string fileName = Path.GetFileName(path);
-                        logger.LogWarning(exception, "Skipping log file {LogFile}: could not read a valid timestamp from its first entry.", fileName);
-                        skippedFiles.Add(fileName);
-                    }
-                }
-
-                paths = [.. selectedPaths];
-                if (skippedFiles.Count > 0)
-                    Response.Headers["X-Skipped-Log-Files"] = string.Join(", ", skippedFiles);
-            }
-
             Response.ContentType = "text/plain; charset=utf-8";
             Response.Headers.AppendCommaSeparatedValues(HeaderNames.Vary, HeaderNames.AcceptEncoding);
 
-            ICompressionProvider? provider = !disableCompression && compressionProvider.CheckRequestAcceptsCompression(HttpContext)
+            ICompressionProvider? provider = compressionProvider.CheckRequestAcceptsCompression(HttpContext)
                 ? compressionProvider.GetCompressionProvider(HttpContext)
                 : null;
             logger.LogInformation("Request Accept-Encoding: {AcceptEncoding}; selected compression provider: {CompressionProvider}",
@@ -114,51 +63,62 @@ public class LogsController(IWebHostEnvironment environment, IResponseCompressio
 
             await using Stream? compressedStream = provider?.CreateStream(Response.Body);
             Stream output = compressedStream ?? Response.Body;
-            byte[] buffer = ArrayPool<byte>.Shared.Rent(16384);
-            try
+            await using var writer = new StreamWriter(output, new UTF8Encoding(false, true), bufferSize: 16384, leaveOpen: true);
+            var batch = new StringBuilder();
+            int linesInBatch = 0;
+
+            foreach (string path in paths)
             {
-                foreach (string path in paths)
+                cancellationToken.ThrowIfCancellationRequested();
+                logger.LogInformation("Processing log file: {LogFile}", Path.GetFileName(path));
+                await using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.Asynchronous | FileOptions.SequentialScan);
+                using var reader = new StreamReader(input, new UTF8Encoding(true, true), detectEncodingFromByteOrderMarks: false, bufferSize: 4096, leaveOpen: true);
+                long lineNumber = 0;
+
+                while (await reader.ReadLineAsync(cancellationToken) is { } line)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    logger.LogInformation("Processing log file: {LogFile}", Path.GetFileName(path));
-                    await using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.Asynchronous | FileOptions.SequentialScan);
-
-                    // Read at least three bytes when available to detect a UTF-8 BOM across short reads.
-                    int bytesRead = await input.ReadAtLeastAsync(buffer.AsMemory(), 3, throwOnEndOfStream: false, cancellationToken);
-                    // Omit each file's UTF-8 BOM (EF BB BF) from the response, but preserve non-BOM bytes.
-                    int start = bytesRead >= 3 && buffer[0] == 0xEF && buffer[1] == 0xBB && buffer[2] == 0xBF ? 3 : 0;
-                    bool hasData = false;
-                    byte lastByte = 0;
-
-                    while (bytesRead > 0)
+                    lineNumber++;
+                    LogEntry? entry;
+                    try
                     {
-                        if (start < bytesRead)
-                        {
-                            hasData = true;
-                            lastByte = buffer[bytesRead - 1];
-                            await output.WriteAsync(buffer.AsMemory(start, bytesRead - start), cancellationToken);
-                            //await Task.Delay(300);
-                            if (flushPerChunk)
-                                await output.FlushAsync(cancellationToken);
-                        }
-
-                        bytesRead = await input.ReadAsync(buffer.AsMemory(), cancellationToken);
-                        start = 0;
+                        entry = JsonSerializer.Deserialize<LogEntry>(line);
+                    }
+                    catch (JsonException exception)
+                    {
+                        logger.LogWarning(exception, "Skipping invalid JSON or incompatible log entry in {LogFile} at line {LineNumber}.", Path.GetFileName(path), lineNumber);
+                        continue;
                     }
 
-                    if (hasData && lastByte != (byte)'\n')
+                    if (entry is null)
                     {
-                        buffer[0] = (byte)'\n';
-                        await output.WriteAsync(buffer.AsMemory(0, 1), cancellationToken);
+                        logger.LogWarning("Skipping non-object log entry in {LogFile} at line {LineNumber}.", Path.GetFileName(path), lineNumber);
+                        continue;
+                    }
+
+                    if (entry.Timestamp is not { } eventTime)
+                    {
+                        logger.LogWarning("Skipping log entry with missing or null @t in {LogFile} at line {LineNumber}.", Path.GetFileName(path), lineNumber);
+                        continue;
+                    }
+
+                    if (eventTime < startTimestamp || eventTime > endTimestamp)
+                        continue;
+
+                    batch.Append(line).Append('\n');
+                    if (++linesInBatch == options.Value.BatchSize)
+                    {
+                        await writer.WriteAsync(batch, cancellationToken);
+                        await writer.FlushAsync(cancellationToken);
+                        batch = new StringBuilder();
+                        linesInBatch = 0;
                     }
                 }
+            }
 
-                await output.FlushAsync(cancellationToken);
-            }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(buffer);
-            }
+            if (linesInBatch > 0)
+                await writer.WriteAsync(batch, cancellationToken);
+
+            await writer.FlushAsync(cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {

@@ -1,19 +1,15 @@
 // Paste this file into the browser console on the API's origin, then run:
 // await consumeLogs('/api/logs', entry => console.log(entry));
-// Stop after the first file whose first entry is older than this UTC time (ddMMyyyyHHmm):
-// await consumeLogs('/api/logs?oldestTimestamp=311220260700', entry => console.log(entry));
+// The default range is the five minutes ending at request time (UTC). For an explicit inclusive range:
+// await consumeLogs('/api/logs?startTimestamp=2026-12-31T07%3A00%3A00Z&endTimestamp=2026-12-31T07%3A05%3A00Z', entry => console.log(entry));
+// Encode '+' in timezone offsets as %2B.
 // Files stream newest-first by name; entries remain in their original order within each file.
-// The final file may contain entries older than the cutoff.
-// Files with unreadable or invalid first entries are skipped when a cutoff is specified.
-// Use '/api/logs/flush-per-chunk' to consume the alternative endpoint.
+// Invalid JSON and entries with invalid or missing timestamps are skipped.
+// '/api/logs/flush-per-chunk' is an equivalent compatibility route; both routes flush every batch.
 async function consumeLogs(url, processEntry, signal) {
     const response = await fetch(url, { signal });
     if (!response.ok) {
         throw new Error(`Log request failed: HTTP ${response.status} ${response.statusText}`);
-    }
-    const skippedFiles = response.headers.get('X-Skipped-Log-Files');
-    if (skippedFiles) {
-        console.warn(`Log files skipped because their first entries could not be read: ${skippedFiles}`);
     }
     if (!response.body) {
         throw new Error('The response does not support streaming.');
